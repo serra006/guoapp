@@ -47,13 +47,13 @@ class SourceSite {
   static const bofeng = SourceSite('bofeng', '暴风', '短剧 · 分类 · 搜索');
   static const qilin = SourceSite('qilin', '麒麟', '短剧 · 分类 · 搜索');
 
-  /// 默认可见的站源：七猫、暴风、红果、韩小圈、鬼片网。
+  /// 默认可见的站源：七猫、暴风、麒麟、红果、韩小圈、鬼片网。
   ///
-  /// 麒麟与青空因上游故障暂时隐藏，见 [pausedValues]；
-  /// 修复后把二者移回本列表即可恢复显示。
+  /// 青空因上游登录门控暂时隐藏，见 [pausedValues]；修复后把它移回本列表即可恢复显示。
   static const primaryValues = [
     qimao,
     bofeng,
+    qilin,
     hongguo,
     hanxiaoquan,
     guipian,
@@ -65,7 +65,6 @@ class SourceSite {
   /// 局域网同步数据里可能还存着这些 id，`isKnown` 需要认识它们，
   /// 否则会把旧数据判成非法站源丢弃（见 local_store.dart:912）。
   static const pausedValues = [
-    qilin,
     sorani,
   ];
 
@@ -84,7 +83,7 @@ class SourceSite {
     SourceSite('huangguoai', '黄果 AI', 'AI 短剧'),
     SourceSite('cloudfront', '黄果旧版', '旧 API 剧库'),
   ];
-  /// 可选站源只剩 5 个 primary，与 README 对外口径「当前可见 5 个站源」一致。
+  /// 可选站源 6 个 primary，与 README 对外口径「当前可见 6 个站源」一致。
   static const knownValues = [...primaryValues];
   /// byId / isKnown 仍然认识历史 id 与暂时隐藏的 id，保证旧数据不被判非法。
   static const allValues = [...primaryValues, ...pausedValues, ...legacyValues];

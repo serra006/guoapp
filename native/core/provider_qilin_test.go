@@ -231,6 +231,11 @@ func TestQilinCatalogPageSendsTypeAndPagination(t *testing.T) {
 //  3. 镜像 host 没登记进 qilinAPIHosts（改了表忘了改 hosts：providerSourceForURL 认不出，
 //     providerURLCandidates 就不会展开，镜像表静默失效）；
 //  4. 镜像丢了采集接口路径（拼出来的地址会 404，而错误信息只会说「返回的数据格式无效」）。
+//
+// **边界**：本用例只查配置一致性，**不保证真有冗余**。它无法发现「两个不同域名指向同一 IP、
+// 共用同一个 SNI 封禁域」——2026-11 实测 www.qlys.cc / qlys.cc 都解析到 38.58.58.103，
+// 真 SNI 一并被 alert 40 拒绝，那次故障里 apex 镜像的冗余是 0。这类检查必须联网做
+// DNS/TLS 探测，放进单测会让离线/CI 环境必挂；换域名时需人工确认新旧域名不属于同一故障域。
 func TestQilinMirrorsStayUsableAfterDomainRotation(t *testing.T) {
 	if len(qilinAPIBaseMirrors) < 2 {
 		t.Fatalf("麒麟至少要两条镜像，否则域名被封就无路可退；当前只有 %d 条：%v",

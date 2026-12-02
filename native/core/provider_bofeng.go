@@ -63,6 +63,14 @@ const (
 	bofengProbeTimeout = 8 * time.Second
 	// 探测失败时单集的标题。上游给的名字可能是「第01集」，直接显示会让人以为这部
 	// 66 集的短剧只有一集；这条文案至少说明「时长未知 + 可以重试」。
+	//
+	// 两种探测失败都走这里，现场可以靠**界面上出现的标题**区分是哪一种：
+	//  1. 播放 URL 本身不是 .m3u8（例如上游改给 HTML 播放页链接）：
+	//     maccmsProbe 直接 ok=false，wantsPlaylist=false，详情保留上游原名（如「全集」），
+	//     用户看不到这条文案——但选集同样只剩 1 条。
+	//  2. URL 以 .m3u8 结尾但响应是 HTML / 404 / 超时：bofengParseManifest 得到 0 分片，
+	//     probeUnknown=true，详情标题被改写成这条「时长未知，可下拉刷新重试」。
+	//     所以真机上看到这条文案，基本可以判定是情况 2，而不是线路格式变了。
 	bofengProbeFailedTitle = "正片（时长未知，可下拉刷新重试）"
 	// 裸数字条目的最大集号。超过这个数的裸数字更可能是清晰度（720/1080/2160），
 	// 而不是集数——短剧不存在 500 集以上。
@@ -282,6 +290,60 @@ func bofengMediaURL(base, raw string) string {
 type bofengPlayItem struct {
 	title string
 	url   string
+}
+
+// bofengMasterVariant 从 master playlist 里取第一个变体（子播放列表）地址。
+//
+// 2026-12 实测麒麟把 index.m3u8 换成了 master playlist：
+//
+//	#EXTM3U
+//	#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=128,RESOLUTION=1920x1080
+//	2000k_1080/hls/index.m3u8
+//
+// 这种响应交给 bofengParseManifest 会被当成「1 个时长 0 的分片」，时长探测于是失败，
+// 详情页误报「正片（时长未知，可下拉刷新重试）」，切片也整条失效。必须下钻一层。
+//
+// 返回地址已按 master 自身的最终 URL 解析成绝对地址；不是 master、或找不到变体时返回 ""。
+// 多码率时取第一条（上游只给 1080p 一路，没必要挑带宽）。
+func bofengMasterVariant(raw, base string) string {
+	if !strings.Contains(raw, "#EXT-X-STREAM-INF") {
+		return ""
+	}
+	pending := false
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		text := strings.TrimSpace(line)
+		if text == "" {
+			continue
+		}
+		if strings.HasPrefix(text, "#EXT-X-STREAM-INF") {
+			pending = true
+			continue
+		}
+		if strings.HasPrefix(text, "#") {
+			continue
+		}
+		if pending {
+			return bofengMediaURL(base, text)
+		}
+	}
+	return ""
+}
+
+// bofengWholeTitle 判断条目标题是不是「整部剧」语义（全集 / 完整版 / 正片…）。
+//
+// 与 bofengIsEpisodeTitle 互补：那些词在 bofengRouteWords 里被当成线路词剔除，
+// 但判断「这条串里有没有一条覆盖整部剧的流」时需要正面识别它们。
+func bofengWholeTitle(title string) bool {
+	title = strings.ToLower(strings.TrimSpace(title))
+	if title == "" {
+		return false
+	}
+	for _, word := range []string{"全集", "完整版", "全剧", "正片", "合集"} {
+		if strings.Contains(title, word) {
+			return true
+		}
+	}
+	return false
 }
 
 // bofengRouteWords 是「线路名/清晰度/语言/来源」这类标记，不是集号。

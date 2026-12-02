@@ -217,21 +217,58 @@ func maccmsChapters(site *maccmsSite, sourceID string, items []bofengPlayItem) [
 
 // maccmsProbe 探测一条播放串的分片结构。失败一律返回 ok=false，由调用方按单集处理：
 // 详情页不该因为探测失败而报错。
+// bofengManifestTotal 累计分片时长。
+func bofengManifestTotal(manifest bofengManifest) time.Duration {
+	total := time.Duration(0)
+	for _, segment := range manifest.segments {
+		total += segment.duration
+	}
+	return total
+}
+
+// maccmsFetchManifest 抓取并解析媒体播放列表，遇到 master playlist 自动下钻第一层变体。
+//
+// 苹果 CMS 站源的上游格式会变：麒麟 2026-12 起把 index.m3u8 从「直接是媒体列表」改成
+// 「master playlist + 一条 1080p 变体」。不下钻的话 bofengParseManifest 只能得到
+// 1 个时长 0 的「分片」，于是时长探测失败（详情页报「时长未知」）、切片整条失效
+// （播放时报「播放列表已变化」）。所有需要读分片的路径都必须走这里。
+//
+// **判据用「总时长 > 0」而不是「分片数 > 0」**：master 里那行变体 URI 本身会被
+// bofengParseManifest 误收成一个 0 秒分片，按分片数判断会直接漏掉下钻。
+//
+// 返回的 finalURL 是实际媒体列表地址：切片渲染出的分片是绝对地址，与 finalURL 无关，
+// 但播放层要把 media.URL 指到能直接播的那一层，不能指回 master。
+func (d *Downloader) maccmsFetchManifest(ctx context.Context, address string) (bofengManifest, string, error) {
+	playlist, finalURL, err := d.fetchMediaPlaylist(ctx, address, "")
+	if err != nil {
+		return bofengManifest{}, "", err
+	}
+	manifest := bofengParseManifest(playlist)
+	if bofengManifestTotal(manifest) > 0 {
+		return manifest, finalURL, nil
+	}
+	variant := bofengMasterVariant(playlist, finalURL)
+	if variant == "" {
+		return manifest, finalURL, nil
+	}
+	sub, subFinal, subErr := d.fetchMediaPlaylist(ctx, variant, "")
+	if subErr != nil {
+		return manifest, finalURL, nil
+	}
+	return bofengParseManifest(sub), subFinal, nil
+}
+
 func (d *Downloader) maccmsProbe(ctx context.Context, address string) (bofengManifest, time.Duration, bool) {
 	if !strings.HasSuffix(strings.ToLower(bofengURLPath(address)), ".m3u8") {
 		return bofengManifest{}, 0, false
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, bofengProbeTimeout)
 	defer cancel()
-	playlist, _, err := d.fetchMediaPlaylist(probeCtx, address, "")
+	manifest, _, err := d.maccmsFetchManifest(probeCtx, address)
 	if err != nil {
 		return bofengManifest{}, 0, false
 	}
-	manifest := bofengParseManifest(playlist)
-	total := time.Duration(0)
-	for _, segment := range manifest.segments {
-		total += segment.duration
-	}
+	total := bofengManifestTotal(manifest)
 	if len(manifest.segments) == 0 || total <= 0 {
 		return manifest, 0, false
 	}
@@ -264,6 +301,50 @@ func maccmsWholeDrama(site *maccmsSite, row map[string]any, total time.Duration)
 	return maccmsShortDrama(site, row)
 }
 
+// maccmsPackedRoute 判断「多集」播放串是不是上游把整剧流拆成几个包冒充的。
+// 是则返回 true 与用于切片的流/manifest，否则返回 false 表示「这些是真分集」。
+//
+// 2026-12 实测麒麟《朝九晚六》：vod_remarks 写「更新至第02集」，播放串里却是
+// 「全集 93.6 分钟 / 第01集 63.2 分钟 / 第02集 60.7 分钟」三条整剧级长流。
+// 这种数据按「集」显示，等于把一整部剧塞进 2 个章节：用户点第 1 集就连看 63 分钟、
+// 且没有任何跳集能力。必须改回整剧切片。
+//
+// 判定刻意保守，三道闸门缺一不可：
+//  1. 只在短剧分类下判断——电影分类 90 分钟是正常正片，切了就是灾难；
+//  2. 只探首条集号流；探测失败一律按「真分集」处理（fail-open）。上游抖动很常见，
+//     宁可显示 2 集，也不能因为一次超时把一部正常的 47 集短剧切成 47 个假集；
+//  3. 时长必须超过 bofengSingleEpisodeLimit（8 分钟）才算打包流。
+//
+// 切片流优先用「全集」条目（语义上覆盖整部剧），只有它确实比首条集号流更长时才替换。
+func (d *Downloader) maccmsPackedRoute(ctx context.Context, site *maccmsSite, row map[string]any, items, episodes []bofengPlayItem) (bool, bofengPlayItem, bofengManifest) {
+	if len(episodes) == 0 || !maccmsShortDrama(site, row) {
+		return false, bofengPlayItem{}, bofengManifest{}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, bofengProbeTimeout)
+	manifest, total, probed := d.maccmsProbe(probeCtx, episodes[0].url)
+	cancel()
+	if !probed || total <= bofengSingleEpisodeLimit {
+		return false, bofengPlayItem{}, bofengManifest{}
+	}
+	route := episodes[0]
+	for _, item := range items {
+		if !bofengWholeTitle(item.title) {
+			continue
+		}
+		if !strings.HasSuffix(strings.ToLower(bofengURLPath(item.url)), ".m3u8") {
+			continue
+		}
+		wholeCtx, wholeCancel := context.WithTimeout(ctx, bofengProbeTimeout)
+		whole, wholeTotal, wholeProbed := d.maccmsProbe(wholeCtx, item.url)
+		wholeCancel()
+		if wholeProbed && wholeTotal > total {
+			route, manifest = item, whole
+		}
+		break
+	}
+	return true, route, manifest
+}
+
 // maccmsSliceChapters 按 bofengSliceTarget 把分片切成逻辑集，返回 nil 表示不切。
 func maccmsSliceChapters(site *maccmsSite, sourceID, address string, manifest bofengManifest) []Chapter {
 	if !manifest.vod || manifest.rotated {
@@ -291,11 +372,10 @@ func maccmsSliceChapters(site *maccmsSite, sourceID, address string, manifest bo
 
 // maccmsSlicePlaylist 在播放阶段把整剧单流裁成本集那一段分片。
 func (d *Downloader) maccmsSlicePlaylist(ctx context.Context, site *maccmsSite, address string, from, to int) (string, string, error) {
-	playlist, finalURL, err := d.fetchMediaPlaylist(ctx, address, "")
+	manifest, finalURL, err := d.maccmsFetchManifest(ctx, address)
 	if err != nil {
 		return "", "", err
 	}
-	manifest := bofengParseManifest(playlist)
 	if !manifest.vod || from < 0 || to > len(manifest.segments) || to <= from {
 		return "", "", errors.New(site.channelName + "播放列表已变化，请刷新详情")
 	}
@@ -571,7 +651,20 @@ func (d *Downloader) fetchMaccmsDetail(ctx context.Context, site *maccmsSite, so
 	// $ 前面的名字可能是集号，也可能是线路名（百度云 / HD国语 / 正片 / 全集…）。
 	// 只有凑到 ≥2 条真集才当多集剧处理，否则整条播放串只代表一部片。
 	if episodes := bofengEpisodeItems(items); len(episodes) >= 2 {
-		chapters = maccmsChapters(site, sourceID, episodes)
+		// 先排除「上游把整剧流拆成几个包冒充分集」：2026-12 实测麒麟《朝九晚六》
+		// 声明「更新至第02集」，但第01集是 63 分钟、第02集是 61 分钟的整剧打包流，
+		// 直接按「集」显示，用户点第 1 集就会连看一整部剧、且没有任何分集控制。
+		// 判据（只在短剧分类下、只探 1 条，非短剧零额外开销）：首条集号流的时长
+		// 明显超过单集上限 → 是打包流。
+		if packed, route, manifest := d.maccmsPackedRoute(ctx, site, row, items, episodes); packed {
+			if sliced := maccmsSliceChapters(site, sourceID, route.url, manifest); len(sliced) > 0 {
+				drama.Tags = bofengAppendTag(drama.Tags, "整剧打包流·按 2 分钟合成分集")
+				chapters = sliced
+			}
+		}
+		if chapters == nil {
+			chapters = maccmsChapters(site, sourceID, episodes)
+		}
 	} else {
 		route, ok := bofengPrimaryRoute(items)
 		if !ok {

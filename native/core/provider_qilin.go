@@ -41,6 +41,11 @@ const (
 // qilinAPIBaseMirrors 麒麟采集接口的可用域名，按「当前实测可用」排序。
 // 两条都是 HTTP 200；顺序即优先级：providerURLCandidates 按这个顺序展开候选，
 // 第一个能通的就被 providerHosts 记住，后续请求直接走它。
+//
+// 注意：这里只保证「两个不同 host」，不保证「两个不同故障域」。2026-11 实测
+// www.qlys.cc 与 qlys.cc 都解析到 38.58.58.103、真 SNI 一并被拒，那次故障中 apex
+// 镜像实为 0 冗余。换域名时要人工确认新域名不与旧域名共用同一 IP/SNI 封禁域，
+// 并同步改 qilinAPIHosts（provider_qilin_test.go 的守卫只查配置一致性，查不出这个）。
 var qilinAPIBaseMirrors = []string{
 	"https://www.qlys.cc/api.php/provide/vod/",
 	"https://qlys.cc/api.php/provide/vod/",
