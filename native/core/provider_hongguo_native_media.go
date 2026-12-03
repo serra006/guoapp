@@ -86,7 +86,20 @@ func (downloader *Downloader) resolveHongguoAppMedia(ctx context.Context, videoI
 
 	state := downloader.hongguoPlaybackIdentityOrFallback(ctx, false)
 
-	// 零、现行 v5 入口（2026-11-16 起唯一还在应答的取址链路）。
+	// 零、GET video_tab（2026-12-03 起的主入口）。
+	//
+	// 12-03 实测：v5 的 POST player/v1 与下面三条老入口全部 200 + 0 字节，
+	// 而这一条 GET 同身份同 vid 立刻返回 21.5KB。上游 0.16.28 也把它当首选。
+	// 它走的是播放签名五件套 + 9 个业务 query，与 v5 的 gzip 信封完全不同，
+	// 所以单独一条分支；成功即清掉 v5 的空响应冷却，避免下次播放被误闸。
+	if media, err := downloader.hongguoVideoTabMedia(ctx, state, videoID); err == nil {
+		hongguoV5ClearEmptyCooldown()
+		return media, nil
+	} else if firstErr == nil {
+		firstErr = err
+	}
+
+	// 一、v5 入口（2026-11-16 ~ 2026-12-02 的应答链路，留作回退）。
 	// 它自己带 gzip + 三元组签名，与下面三条老入口的发送路径完全不同，
 	// 所以单独走一条分支，而不是塞进 entries 表里。
 	if media, err := downloader.hongguoV5Attempt(ctx, state, videoID); err == nil {
