@@ -1097,3 +1097,75 @@ UA、`content-type: application/json; charset=utf-8`、`accept: application/json
 「目录 160 / 详情 60 集」这两条是刻意加的：证明改取流**没有**碰到签名链路。
 
 全量 `go test ./core/` 的失败集与本轮改动前**完全一致**（6 项，均为既有问题），无新增回归。
+
+## 二十三、红果再次「全员无法播放」：改走 video_tab 取流（TV 1.0.24 / 手机 0.2.93，2026-12-03）
+
+### 1. 现象
+
+2026-12-03 上午实测（本机 Go 直连 + 真机）：
+
+| 链路 | 结果 |
+| --- | --- |
+| 目录 | 正常，153 条 |
+| 详情 | 正常，26 / 50 / 80 集 |
+| 取流（v5 信封 + 三条老入口） | **全部 HTTP 200 + 0 字节** |
+
+失败响应的头是 `X-Dsa-Origin-Status: 200`、`Server-Timing: tt_agw; dur=24`——
+路由命中、源站也是空体，属于**服务端层面的软拒绝**，与签名是否有效无关（签名错了会回业务 code）。
+
+### 2. 根因
+
+上游 `N3urda/hongguoTV` 在 12-02 发了 0.16.28，播放模型请求全面切到 GET：
+
+```
+GET /reading/bookapi/video_tab/multi_video_model/v1/
+```
+
+同身份、同 vid 做形态对照（2026-12-03 09:59）：
+
+| 形态 | 集群 | 结果 |
+| --- | --- | --- |
+| GET video_tab（version 73932） | a | 21500 字节，code=0 |
+| GET video_tab（version 73932） | b | 21480 字节，code=0 |
+| GET video_tab（version 74532） | a | 21471 字节，code=0 |
+| POST `player/v1`（我们旧版在用的） | a | **0 字节** |
+
+`version_code` 在这条路径上不是判据（73932 / 74532 都行），判据是「GET + video_tab +
+9 个业务参数 + 播放签名五件套」。旧的 POST 信封形态被单独关掉了。
+
+### 3. 改动
+
+新增 `native/core/provider_hongguo_video_tab.go`：
+
+- 路径 `GET /reading/bookapi/video_tab/multi_video_model/v1/`；
+- query 在既有登记身份基础上覆盖版本三件套（73932 / 7.3.9.32），并补齐 9 个业务参数，
+  `from_video_id` 必须以**空串存在**（缺字段回 100103 PARAM_INVALID）；
+- 签名直接复用 `signHongguoPlaybackRequest`（Gorgon + Argus551 + Ladon + Khronos + Req-Ticket），
+  GET 无 body 所以不带 `X-Ss-Stub`；
+- 解析 `data.video_model_data[vid].video_model`——注意它是 **JSON 字符串**不是对象；
+  严格只认本次 vid，批量响应里混着别的集时宁可报错也不张冠李戴。
+
+`resolveHongguoAppMedia` 里把它插到最前，成功即 `hongguoV5ClearEmptyCooldown()`；
+v5 与三条老入口全部保留为回退，站方再开合时能自动接上。
+
+### 4. 验证
+
+离线（`provider_hongguo_video_tab_test.go`，5 个用例全绿）：query 字段完整性、
+GET + 五件套头、`video_model_data` 解析、外来 vid 必须拒绝、0 字节归为软拒绝。
+
+真实链路（本机 Go，3 部剧 × 第 1/6 集）：全部 `HTTP 206 + video/mp4 + 1MB`，
+首部 `\x00\x00\x00\x1cftypisom ... moov/mvhd`，耗时 145–253ms。
+
+真机（Redmi M2012K10C / Android 13，0.2.93 通用包）：
+
+- 漫剧「一勺不凉」第 1、2 集：出画、进度前进、控件自动隐藏；
+- 真人剧「一品保镖」第 1、35 集（92 集，1-50 / 51-92 分页）：出画、字幕正常渲染；
+- 七猫「抚远不远」第 1 集：16:9 出画，回归无影响；
+- logcat 无取流报错，仅 `c2.mtk.hevc.decoder` 配置行（红果下发 HEVC，走硬解）。
+
+### 5. 下次红果再挂的排查顺序
+
+1. 先确认是不是 `200 + 0 字节`（不是就问签名，别耗在 Gorgon 上）；
+2. 用「同身份、同 vid」做形态矩阵：GET video_tab vs POST player/v1 vs 三条老入口；
+3. video_tab 也空时，再查 v5 的 `message f(21)` 是否仍为 312、device 信封是否仍 36 字段；
+4. 上游 release 是权威线索：`/repos/N3urda/hongguoTV/releases` 看「播放接口」「空响应」「线路」。
