@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -737,6 +738,53 @@ func hongguoV5Helios(stamp, random uint32) string {
 // 需要按别的档位生成签名（只用于比对旧参考向量）时，走 hongguoV5MedusaWithTag
 // 显式传入档位，**不要**改动这个常量。
 const hongguoV5MessageField21 = 312
+
+// hongguoV5Field21Alt 是上游 0.16.30（2026-12-03）在 7.4.7.32 上实测出的档位。
+//
+// 他们在 release 里写得很明确：「7.4.7.32 的实际网络请求用 369（zigzag 738），
+// 直接调 SDK 仍发 312，但那个请求会被 200 + 0 字节拒掉」。也就是说 312 与 369
+// 都可能是站方当前认可的档位，取决于对方把哪一套当成「现行客户端」。
+//
+// 我们 2026-12-10 实测：video_tab 那条入口不经过 Medusa，312 完全可用；但 v5 信封
+// 这条回退链路一旦被站方切到 369，写死 312 就会立刻变成 200 + 0 字节，且没有任何
+// 可读报错。所以不写死：按「上次成功的档位优先、空响应再换另一档」的阶梯尝试。
+const hongguoV5Field21Alt = 369
+
+// hongguoV5Field21Ladder 是档位尝试顺序的候选表（首项是长期验证值）。
+var hongguoV5Field21Ladder = []int{hongguoV5MessageField21, hongguoV5Field21Alt}
+
+// hongguoV5Field21Chosen 记录「最近一次真正出数据」的档位，0 表示还没定过。
+// 用原子量存：取流可能并发（预载与手动播放同时进行），档位切换必须无锁。
+var hongguoV5Field21Chosen atomic.Int32
+
+// hongguoV5Field21Tag 返回本轮应使用的档位。
+func hongguoV5Field21Tag() int {
+	if tag := int(hongguoV5Field21Chosen.Load()); tag != 0 {
+		return tag
+	}
+	return hongguoV5MessageField21
+}
+
+// hongguoV5PreferField21 记录出过数据的档位，后续请求直接用它。
+func hongguoV5PreferField21(tag int) {
+	if tag == 0 {
+		return
+	}
+	hongguoV5Field21Chosen.Store(int32(tag))
+}
+
+// hongguoV5Field21Order 返回本轮尝试顺序：上次成功的档位在前，其余按表补齐。
+func hongguoV5Field21Order() []int {
+	head := hongguoV5Field21Tag()
+	order := make([]int, 0, len(hongguoV5Field21Ladder))
+	order = append(order, head)
+	for _, tag := range hongguoV5Field21Ladder {
+		if tag != head {
+			order = append(order, tag)
+		}
+	}
+	return order
+}
 
 // hongguoV5Medusa 是长签名头：核心信封 + F13 + xmxor + AesV3 三层叠加。
 // 任何一处偏差都只会得到 HTTP 200 + 0 字节，没有可读的报错。

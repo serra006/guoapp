@@ -48,6 +48,9 @@ type Downloader struct {
 	rankings              rankingCache
 	cfg                   Config
 	client                *http.Client
+	// directClient 与 client 共用解析器与 CDN 通道，但不挂系统代理。
+	// 只给「媒体资产请求被代理出口拒绝」时的一次性回退用（见 network_media.go）。
+	directClient          *http.Client
 	huangdouDetails       map[string]huangdouDetailEntry
 	huangdouDetailPending map[string]*huangdouDetailCall
 	providerMu            sync.Mutex
@@ -282,6 +285,9 @@ func newNativeEngine(directory string) (*nativeEngine, error) {
 	fallback := newCdnSniFallbackTransport(masked, transport, resolver)
 	// 站源接口域名在传输层失败（拨号/握手/被重置）时会自动换另一条通道再试一次，
 	// 见 network_provider_retry.go；其他域名完全透传，不受影响。
+	directTransport := transport.Clone()
+	directTransport.Proxy = nil
+	directRouter := &proxyRouter{mode: "direct"}
 	d.client = &http.Client{Transport: newProviderRetryTransport(fallback, transport, resolver, router), Timeout: 45 * time.Second,
 		CheckRedirect: func(request *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
@@ -292,6 +298,20 @@ func newNativeEngine(directory string) (*nativeEngine, error) {
 			}
 			return nil
 		}}
+	// 直连副本：同一套解析器 / CDN 优选 / 掩码通道，只把代理摘掉。
+	//
+	// 为什么要单独一份：站源的视频挂在 <前缀>.<随机域>.cn 这类云 CDN 上，一旦走系统代理
+	// （尤其是海外出口），这些 CDN 会直接回 403/404，用户看到的就是「站源全挂」。
+	// 代理只在「媒体资产取流」失败时被绕开一次，接口流量仍按用户设置走代理。
+	d.directClient = &http.Client{Transport: newProviderRetryTransport(
+		newCdnSniFallbackTransport(
+			newGuipianCdnMaskTransport(
+				newHongguoSniMaskTransport(
+					newHuangguoBrowserTransport(newCDNTransport(directTransport, resolver), d),
+					directTransport),
+				directTransport, resolver),
+			directTransport, resolver),
+		directTransport, resolver, directRouter), Timeout: 45 * time.Second}
 	engine := &nativeEngine{downloader: d, directory: directory, catalogs: map[string][]nativeDrama{}, catalogStates: map[string]nativeCatalogState{}}
 	engine.loadResourceSettings()
 	d.loadRankingCache()

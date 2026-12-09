@@ -1169,3 +1169,69 @@ GET + 五件套头、`video_model_data` 解析、外来 vid 必须拒绝、0 字
 2. 用「同身份、同 vid」做形态矩阵：GET video_tab vs POST player/v1 vs 三条老入口；
 3. video_tab 也空时，再查 v5 的 `message f(21)` 是否仍为 312、device 信封是否仍 36 字段；
 4. 上游 release 是权威线索：`/repos/N3urda/hongguoTV/releases` 看「播放接口」「空响应」「线路」。
+
+## 二十四、开着代理时「除红果外全挂」：媒体取流加直连回退（TV 1.0.25 / 手机 0.2.94，2026-12-10）
+
+### 1. 现象
+
+2026-12-10 复测六个站源时出现一组矛盾数据：
+
+| 环境 | 暴风 | 麒麟 | 韩小圈 | 七猫 | 鬼片 |
+| --- | --- | --- | --- | --- | --- |
+| 直连（`proxyMode=direct`） | 206 TS | 206 TS | 206 TS | 206 TS | 206 TS |
+| 系统代理（v2rayN `127.0.0.1:20808`） | **404** | **403** | **403** | 206 | 206 |
+
+同一条 URL、同一秒、同一身份，裸通道 200、引擎通道 404/403。逐层拆传输链
+（`transport → cdn → browser → hongguoSNI → guipianMask → sniFallback → providerRetry`）
+时**每一层单独跑都是 200**，唯独挂了 `router.proxy` 的 `d.client` 失败。
+
+出口实测：直连 `114.86.84.79`（中国电信），代理 `104.28.154.7`（Cloudflare / 美国）。
+结论：**这些云 CDN 对海外出口回 403/404**，与站源、签名、身份全都无关。
+
+### 2. 两个坑
+
+**坑一：错误信息会骗人。** 403 被 `requestLimiter.observe` 记成 host 冷却后，
+下一次请求直接返回「请在 N 秒后重试」，看起来像站点限流；实际是代理出口被拒。
+排查时必须先看「同一地址直连是否 200」，否则会在签名上白耗一天。
+
+**坑二：回退必须发生在 `limiter.observe` 之前。** 第一版把回退写在
+`doMediaRequest` 外层，代理 403 已经把 host 记进冷却，直连重放又被 `acquire`
+挡回来，等于没改。现在回退下沉到 `doMediaRequestOnChannel`，在记账之前完成切换。
+
+**坑三：流代理走的是另一条路。** 播放实际由本机流代理（`app_stream.go`）取上游，
+它传的是 `client` 的**浅拷贝**。只改 `doMediaRequest` 覆盖不到它——第一版复测时
+`direct-retry` 日志明明 200，上层仍报 404，就是因为流代理没走到回退逻辑。
+现在按「同一逻辑通道」处理：`doMediaRequestWithClient` 一律允许回退，递归进直连时
+显式关闭。**不能用 `client.Transport == d.client.Transport` 判断身份**——Transport 是
+接口，测试桩若为带函数字段的结构体，比较会 panic（`uncomparable type`）。
+
+### 3. 改动
+
+- `network_media.go`：新增 `mediaProxyFallback` / `mediaRetryRequest` /
+  `doMediaRequestOnChannel`；触发条件 = 配了代理且本次请求会走它 + 失败形态为
+  403 / 404 / 429 / 451 或传输层失败。站源自己的 5xx 与超时不重放。
+  只重放无 body 的 GET（有 body 的字节已发出，重放会拿到半截流）。
+- `app_runtime.go`：`Downloader` 增加 `directClient`——同一套解析器 / CDN 优选 /
+  掩码通道，只把代理摘掉；代理仅在媒体取流失败时被绕开一次，接口流量仍按用户设置。
+- 红果 `field21` 改成阶梯：`hongguoV5Field21Ladder = {312, 369}`，成功档位记在
+  `atomic.Int32` 里，下一轮优先；空响应 / 无本次 vid 才换档，其他失败不换。
+  来源：上游 0.16.30 的注释「7.4.7.32 实际请求用 369，SDK 直调发 312 但会被 200/0B 拒」。
+  **换档与换身份是两件事**：换身份要新增设备登记，`hongguoV5RotateAttempts` 仍固定 1。
+
+### 4. 验证
+
+离线：`network_media_proxy_test.go` 5 个用例（403/404/429 回退、传输层失败回退、
+健康响应不回退、未配代理不回退、无直连通道不回退）；
+`provider_hongguo_v5_field21_test.go` 3 个用例（默认档位与顺序、换档后签名确实不同、
+只有空响应/无 vid 才换档）。
+
+真实链路（同一台机、系统代理保持开启）：七猫 / 暴风 / 麒麟 / 韩小圈 / 鬼片各 3 条
+**全部 206 + TS**；红果四分类（全部、真人剧、漫剧、AI剧）各 2 部剧 × 第 1/6 集
+共 16 次取流全部 206 + `video/mp4`。
+
+### 5. 下次再遇到「站源全挂」的排查顺序
+
+1. 先量出口：`proxyMode=direct` 再跑一遍同一地址。直连 200 = 代理出口被拒，别查签名。
+2. 看错误形态：`HTTP 403，请在 N 秒后重试` 是**我们自己的限流器**在复述上游 403，
+   不是站点在限流。
+3. 只改媒体链路，不要动接口链路：接口走代理是用户的选择，媒体是「拿不到就换条路」。

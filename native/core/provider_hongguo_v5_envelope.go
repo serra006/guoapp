@@ -91,6 +91,13 @@ func hongguoV5EnvelopeDeviceToken(nonce string) string {
 // next 是随机源；额外两次抽取用于 env 的启动序号与进程号。
 func hongguoV5EnvelopeMedusaWith(profile hongguoV5Profile, query string, body []byte, stamp uint32,
 	nonce string, started int64, next func() (uint32, error)) (string, error) {
+	return hongguoV5EnvelopeMedusaWithTag(profile, query, body, stamp, hongguoV5Field21Tag(), nonce, started, next)
+}
+
+// hongguoV5EnvelopeMedusaWithTag 在完整信封形态上暴露 medusa message field 21 档位，
+// 供「312 ↔ 369」阶梯重试使用（见 hongguoV5Field21Ladder）。
+func hongguoV5EnvelopeMedusaWithTag(profile hongguoV5Profile, query string, body []byte, stamp uint32,
+	tag int, nonce string, started int64, next func() (uint32, error)) (string, error) {
 	queryHash := hongguoSM3([]byte(query))
 	bodyHash := md5.Sum(body)
 	f13 := hongguoV5F13(queryHash[:], bodyHash[:], stamp)
@@ -157,7 +164,7 @@ func hongguoV5EnvelopeMedusaWith(profile hongguoV5Profile, query string, body []
 		hongguoV5SF(9, int64(hongguoV5SDKVersionCode)), hongguoV5SF(10, flags),
 		hongguoV5SF(12, stamp), hongguoV5SF(13, f13), hongguoV5SF(14, queryHash[:6]),
 		hongguoV5SF(15, counters), hongguoV5SF(16, deviceToken), hongguoV5SF(17, stamp),
-		hongguoV5SF(20, "none"), hongguoV5SF(21, hongguoV5MessageField21),
+		hongguoV5SF(20, "none"), hongguoV5SF(21, tag),
 		hongguoV5SF(23, environment),
 		hongguoV5SF(24, `{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}`),
 	)
@@ -200,16 +207,21 @@ func hongguoV5EnvelopeMedusaWith(profile hongguoV5Profile, query string, body []
 }
 
 func hongguoV5EnvelopeMedusa(profile hongguoV5Profile, query string, body []byte, stamp uint32) (string, error) {
-	return hongguoV5EnvelopeMedusaWith(profile, query, body, stamp,
+	return hongguoV5EnvelopeMedusaTag(profile, query, body, stamp, hongguoV5Field21Tag())
+}
+
+// hongguoV5EnvelopeMedusaTag 用指定档位生成 X-Medusa（阶梯重试用）。
+func hongguoV5EnvelopeMedusaTag(profile hongguoV5Profile, query string, body []byte, stamp uint32, tag int) (string, error) {
+	return hongguoV5EnvelopeMedusaWithTag(profile, query, body, stamp, tag,
 		hongguoV5ProcessNonce, hongguoV5ProcessStarted, hongguoV5Random)
 }
 
 // hongguoV5EnvelopePlaybackRequest 走完整信封形态的现行取流入口。
-func (downloader *Downloader) hongguoV5EnvelopePlaybackRequest(ctx context.Context, state hongguoIdentityState, videoID string) (map[string]any, error) {
-	return downloader.hongguoV5EnvelopePost(ctx, hongguoV5Path, hongguoV5Payload(videoID), state)
+func (downloader *Downloader) hongguoV5EnvelopePlaybackRequest(ctx context.Context, state hongguoIdentityState, videoID string, tag int) (map[string]any, error) {
+	return downloader.hongguoV5EnvelopePost(ctx, hongguoV5Path, hongguoV5Payload(videoID), state, tag)
 }
 
-func (downloader *Downloader) hongguoV5EnvelopePost(ctx context.Context, path string, payload map[string]any, state hongguoIdentityState) (map[string]any, error) {
+func (downloader *Downloader) hongguoV5EnvelopePost(ctx context.Context, path string, payload map[string]any, state hongguoIdentityState, tag int) (map[string]any, error) {
 	profile := hongguoV5EnvelopeProfile(state)
 	signer := func(pf hongguoV5Profile, body []byte, now time.Time) (string, http.Header, error) {
 		query, err := hongguoV5TuneTicket(pf, body, now)
@@ -220,7 +232,7 @@ func (downloader *Downloader) hongguoV5EnvelopePost(ctx context.Context, path st
 		if err != nil {
 			return "", nil, err
 		}
-		medusa, err := hongguoV5EnvelopeMedusa(pf, query, body, uint32(now.Unix()))
+		medusa, err := hongguoV5EnvelopeMedusaTag(pf, query, body, uint32(now.Unix()), tag)
 		if err != nil {
 			return "", nil, err
 		}

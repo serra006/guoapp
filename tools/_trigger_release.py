@@ -6,7 +6,7 @@
 import gh_api as api
 
 BRANCH = "main"
-MSG = "发布 0.2.93 / TV 1.0.24：红果取流改走 video_tab 接口，恢复播放"
+MSG = "发布 0.2.94 / TV 1.0.25：媒体取流加直连回退，修掉开代理时站源全挂"
 
 ref = api.get(api.repo_path(f"/git/ref/heads/{BRANCH}"))
 head_sha = ref["object"]["sha"]

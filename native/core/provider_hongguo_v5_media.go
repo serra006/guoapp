@@ -240,19 +240,45 @@ func (downloader *Downloader) hongguoV5Once(ctx context.Context, state hongguoId
 	if hongguoV5EmptyCooling() {
 		return providerMedia{}, errHongguoAppEmpty
 	}
-	result, err := downloader.hongguoV5EnvelopePlaybackRequest(ctx, state, videoID)
-	if err != nil {
-		if errors.Is(err, errHongguoAppEmpty) {
-			hongguoV5MarkEmpty()
+	// 档位阶梯：先试上次出过数据的档位，空响应再换另一档试一次。
+	//
+	// 换档是廉价的（同一条请求只换一个签名字段），与「换身份」完全不同——后者会
+	// 新增设备登记、有被站方封禁的风险，所以 hongguoV5RotateAttempts 仍固定为 1。
+	var lastErr error
+	order := hongguoV5Field21Order()
+	for index, tag := range order {
+		result, err := downloader.hongguoV5EnvelopePlaybackRequest(ctx, state, videoID, tag)
+		if err != nil {
+			lastErr = err
+			if !hongguoV5Field21Fallbackable(err) || index == len(order)-1 {
+				break
+			}
+			continue
 		}
-		return providerMedia{}, err
+		media, err := hongguoAppMediaFromAny(result, videoID)
+		if err != nil {
+			lastErr = err
+			if !hongguoV5Field21Fallbackable(err) || index == len(order)-1 {
+				break
+			}
+			continue
+		}
+		hongguoV5PreferField21(tag)
+		hongguoV5ClearEmptyCooldown()
+		return media, nil
 	}
-	media, err := hongguoAppMediaFromAny(result, videoID)
-	if err != nil {
-		return providerMedia{}, err
+	if errors.Is(lastErr, errHongguoAppEmpty) {
+		hongguoV5MarkEmpty()
 	}
-	hongguoV5ClearEmptyCooldown()
-	return media, nil
+	return providerMedia{}, lastErr
+}
+
+// hongguoV5Field21Fallbackable 判断这次失败值不值得换档位重试。
+//
+// 只认「空响应」与「没有本次 vid」：这两种在站方口径里就是「档位/身份不被认可」。
+// HTTP 异常、业务码非 0、JSON 坏掉换档位也没用，只会多打一次请求。
+func hongguoV5Field21Fallbackable(err error) bool {
+	return errors.Is(err, errHongguoAppEmpty) || errors.Is(err, errHongguoAppNoMedia)
 }
 
 // hongguoV5Retryable 判断这次失败值不值得换身份重试。
