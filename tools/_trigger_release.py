@@ -6,7 +6,7 @@
 import gh_api as api
 
 BRANCH = "main"
-MSG = "发布 0.2.94 / TV 1.0.25：媒体取流加直连回退，修掉开代理时站源全挂"
+MSG = "发布 0.2.94 / TV 1.0.25：媒体取流加直连回退、分类首屏自动补齐，修掉开代理站源全挂与目录太少"
 
 ref = api.get(api.repo_path(f"/git/ref/heads/{BRANCH}"))
 head_sha = ref["object"]["sha"]

@@ -39,11 +39,14 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
   bool _failedMore = false;
   String? _error;
   int _generation = 0;
+  Timer? _autoFillTimer;
+  int _autoFillRounds = 0;
 
   @override
   void initState() {
     super.initState();
     widget.repository.catalogUpdates.addListener(_metadataChanged);
+    _scroll.addListener(_onScroll);
     _load();
   }
 
@@ -52,6 +55,8 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     _generation++;
     widget.repository.catalogUpdates.removeListener(_metadataChanged);
     unawaited(widget.repository.cancelRecommendations());
+    _autoFillTimer?.cancel();
+    _scroll.removeListener(_onScroll);
     _scroll.dispose();
     super.dispose();
   }
@@ -69,6 +74,10 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
 
   Future<void> _load({bool more = false, bool force = false}) async {
     if (more && (_loading || _more || !_hasMore)) return;
+    if (!more) {
+      _autoFillTimer?.cancel();
+      _autoFillRounds = 0;
+    }
     final generation = ++_generation;
     final genre = _genre;
     setState(() {
@@ -92,6 +101,7 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
         _error = page.warning.isEmpty ? null : page.warning;
         _loading = _more = false;
       });
+      _scheduleAutoFill();
     } catch (error) {
       if (!mounted || generation != _generation) return;
       setState(() {
@@ -103,6 +113,8 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
 
   void _select(String genre) {
     if (_genre == genre) return;
+    _autoFillTimer?.cancel();
+    _autoFillRounds = 0;
     setState(() {
       _genre = genre;
       _items = [];
@@ -110,6 +122,47 @@ class _RecommendationsScreenState extends State<RecommendationsScreen> {
     });
     if (_scroll.hasClients) _scroll.jumpTo(0);
     _load();
+  }
+
+  /// 滚动到距底部一屏半以内自动续一轮推荐，省得每次都要点「继续推荐」。
+  void _onScroll() {
+    // 切类型时 jumpTo(0) 会同步回调一次，此时列表已清空，不该顺手续一页。
+    if (_items.isEmpty) return;
+    if (_loading || _more || !_hasMore || !_scroll.hasClients) return;
+    final position = _scroll.position;
+    final threshold = (position.viewportDimension * 1.5).clamp(320.0, 900.0);
+    if (position.extentAfter > threshold) return;
+    unawaited(_load(more: true));
+  }
+
+  /// 首屏渲染后检查剩余可滚距离，内容不足约两屏时自动补一轮。
+  void _scheduleAutoFill() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _maybeAutoFill();
+    });
+  }
+
+  void _maybeAutoFill() {
+    if (!mounted ||
+        _loading ||
+        _more ||
+        !_hasMore ||
+        _error != null ||
+        _items.isEmpty ||
+        _autoFillRounds >= 2 ||
+        !_scroll.hasClients) {
+      return;
+    }
+    final position = _scroll.position;
+    final threshold = (position.viewportDimension * 1.0).clamp(280.0, 720.0);
+    if (position.extentAfter > threshold) return;
+    _autoFillRounds++;
+    _autoFillTimer?.cancel();
+    _autoFillTimer = Timer(const Duration(milliseconds: 200), () {
+      if (!mounted || _loading || _more || !_hasMore) return;
+      unawaited(_load(more: true));
+    });
   }
 
   @override

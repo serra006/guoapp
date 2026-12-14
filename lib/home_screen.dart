@@ -47,6 +47,8 @@ class _HomeScreenState extends State<HomeScreen> {
   final _search = TextEditingController();
   final _scroll = ScrollController();
   Timer? _debounce;
+  Timer? _autoFillTimer;
+  int _autoFillRounds = 0;
   late SourceSite _source;
   bool _allSources = false;
   List<Drama> _items = [];
@@ -54,6 +56,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _loadingMore = false;
   bool _hasMore = true;
   String? _error;
+
   /// 与 _error 区分：_error 也可能是「降级提示」（部分结果可用），
   /// 只有请求真的抛异常才算失败。否则「搜索命中 0 条」会被渲染成「暂时无法加载」，
   /// 看上去像站源挂了，实际上是没有匹配结果。
@@ -462,6 +465,7 @@ class _HomeScreenState extends State<HomeScreen> {
     unawaited(_browser.cancel());
     unawaited(widget.repository.cancelSuggestions());
     _debounce?.cancel();
+    _autoFillTimer?.cancel();
     _search.dispose();
     _scroll.removeListener(_onCatalogScroll);
     _scroll.dispose();
@@ -495,6 +499,44 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  /// 首屏渲染完成后检查一次「还能滚多远」：如果一屏内容不足（比如切到冷门分类
+  /// 只回了一页），自动续一页把首屏铺满，省得用户非得手动点「加载更多」。
+  void _scheduleCatalogAutoFill() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _showRecommendations) return;
+      _maybeCatalogAutoFill();
+    });
+  }
+
+  void _maybeCatalogAutoFill() {
+    if (!mounted ||
+        _showRecommendations ||
+        _loading ||
+        _loadingMore ||
+        !_hasMore ||
+        _failed ||
+        _error != null ||
+        _submittedQuery.isNotEmpty ||
+        _visible.isEmpty ||
+        !_scroll.hasClients) {
+      return;
+    }
+    // 保守限流：单源最多自动补 2 轮，多源合并只补 1 轮。
+    final limit = _group.sources.length > 1 ? 1 : 2;
+    if (_autoFillRounds >= limit) return;
+    final position = _scroll.position;
+    final threshold = (position.viewportDimension * 1.0).clamp(280.0, 720.0);
+    // 不可滚动时 extentAfter 为 0，同样会触发续页。
+    if (position.extentAfter > threshold) return;
+    _autoFillRounds++;
+    _autoFillTimer?.cancel();
+    _autoFillTimer = Timer(const Duration(milliseconds: 200), () {
+      if (!mounted || _showRecommendations || _loading || _loadingMore) return;
+      if (!_hasMore) return;
+      unawaited(_load(more: true));
+    });
+  }
+
   void _metadataChanged() {
     final drama = widget.repository.catalogUpdates.latest;
     if (!mounted || drama == null || !widget.store.allowsSource(drama.source)) {
@@ -519,6 +561,10 @@ class _HomeScreenState extends State<HomeScreen> {
   }) async {
     if (_showRecommendations) return;
     if (more && (_loading || _loadingMore || !_hasMore)) return;
+    if (!more) {
+      _autoFillTimer?.cancel();
+      _autoFillRounds = 0;
+    }
     final generation = ++_generation;
     final group = _group;
     final query = _onlineSearch ? _search.text.trim() : '';
@@ -555,6 +601,8 @@ class _HomeScreenState extends State<HomeScreen> {
       unawaited(
         saveUserChange(context, () => widget.store.refreshDramas(result.items)),
       );
+      // cacheOnly 只会来自站源更新后的「只读本地缓存」，不该再自动发网络续页。
+      if (!cacheOnly) _scheduleCatalogAutoFill();
     }
 
     final startedAt = DateTime.now();
@@ -731,9 +779,8 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     if (!_selectedDramas.containsKey(drama.id) &&
         _selectedDramas.length >= BatchDownloads.maxDramas) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('一次最多选择 50 部短剧，请分批下载')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('一次最多选择 50 部短剧，请分批下载')));
       return;
     }
     setState(() {
@@ -802,6 +849,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _pauseCatalog() {
     _debounce?.cancel();
+    _autoFillTimer?.cancel();
     _generation++;
     unawaited(_browser.cancel());
     unawaited(widget.repository.cancelSuggestions());
@@ -872,11 +920,7 @@ class _HomeScreenState extends State<HomeScreen> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             for (final entry in entries) ...[
-              _tvNavItem(
-                icon: entry.$1,
-                text: entry.$2,
-                tab: entry.$3,
-              ),
+              _tvNavItem(icon: entry.$1, text: entry.$2, tab: entry.$3),
               const SizedBox(height: 10),
             ],
           ],
@@ -1396,7 +1440,8 @@ class _HomeScreenState extends State<HomeScreen> {
                   : items.isEmpty
                   ? StatusPanel(
                       title: '没有找到匹配的短剧',
-                      message: _error ??
+                      message:
+                          _error ??
                           (_hideVip
                               ? '可以换个搜索词，或显示 VIP 内容。'
                               : widget.store.sources.length > 1
@@ -1483,9 +1528,9 @@ class _HomeScreenState extends State<HomeScreen> {
                                         : Text(
                                             '已经看到这里的全部剧集',
                                             style: TextStyle(
-                                              color: Theme.of(
-                                                context,
-                                              ).colorScheme.onSurfaceVariant,
+                                              color: Theme.of(context)
+                                                  .colorScheme
+                                                  .onSurfaceVariant,
                                               fontSize: 12,
                                             ),
                                           ),
