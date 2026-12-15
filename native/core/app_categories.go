@@ -46,6 +46,10 @@ func validNativeCategory(source, category string) bool {
 				return true
 			}
 		}
+		// 题材分类（theme:cate_XXXX）：只收录红果题材表里的条目，其余一律拒绝。
+		if _, ok := hongguoThemeCategory(category); ok {
+			return true
+		}
 	case sourceHuangguoAI:
 		for _, entry := range nativeAICategories {
 			if category == entry.ID {
@@ -89,6 +93,10 @@ func (engine *nativeEngine) nativeCategories(ctx context.Context, source string,
 	case sourceHongguo:
 		for _, genre := range hongguoAppGenres {
 			all = append(all, nativeCategory{ID: genre.key, Name: genre.name})
+		}
+		// 题材分类排在 genre 之后：全部 / 真人剧 / 漫剧 / AI 剧 / 25 个题材 = 29 项。
+		for _, theme := range hongguoAppThemes {
+			all = append(all, nativeCategory{ID: hongguoThemeCategoryKey(theme.ID), Name: theme.Name})
 		}
 		return all, nil
 	case sourceHuangguoAI:

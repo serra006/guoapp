@@ -6,7 +6,7 @@
 import gh_api as api
 
 BRANCH = "main"
-MSG = "发布 0.2.95 / TV 1.0.26：去掉缓存题材标签拼出的本地伪分类，修掉玄幻仙侠/奇幻脑洞这类分类只有 1 部剧、加载更多无效"
+MSG = "发布 0.2.96 / TV 1.0.27：红果分类栏新增 25 个真实题材分类（都市/古装/玄幻/奇幻/悬疑等），可按题材筛选并正常翻页"
 
 ref = api.get(api.repo_path(f"/git/ref/heads/{BRANCH}"))
 head_sha = ref["object"]["sha"]

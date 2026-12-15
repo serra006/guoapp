@@ -1301,3 +1301,58 @@ GET + 五件套头、`video_model_data` 解析、外来 vid 必须拒绝、0 字
 
 CI 出包后真机确认：红果分类栏只剩 全部 / 推荐 / 真人剧 / 漫剧 / AI 剧，原「玄幻仙侠」
 等伪分类不再出现；其余站源分类与播放不受影响。
+
+## 二十七、红果分类栏新增 25 个真实题材分类（TV 1.0.27 / 手机 0.2.96，2026-12-15）
+
+### 1. 现象
+
+上一版（1.0.26 / 0.2.95）去掉缓存题材标签拼出来的「本地伪分类」后，红果分类栏只剩
+全部 / 真人剧 / 漫剧 / AI 剧，颗粒度太粗，用户反馈「分类太少，找剧难」。
+
+### 2. 接口事实（已用一次性探测脚本核实，脚本已删除）
+
+- 入口仍是 `POST /reading/distribution/category/landpage/v/`（`hongguoAppRequest`），
+  payload 形状与现有 genre 分类完全一致。
+- 在 `select_items` 里设 `genre: ["short_play"]` + `category_dim_theme: ["cate_XXXX"]`，
+  `req_scene: "default"`、`sort: ["online_time"]`、`limit: 18`，返回约 18 条、
+  `has_more: true`，按 `next_offset`（18 → 36 → 54）与 `session_id` 可连续翻页、
+  无重复，解析仍走现有 `parseHongguoCatalogPage`。
+- 题材筛选**只对真人剧（short_play）有效**：`comic_series` / `ai_series` 带题材返回 0 条。
+- 题材选项来自分类接口 only_panel 的 `category_dim_theme`，共 25 个可用；
+  **「魔幻」`cate_9164` 接口里存在但返回 0 条，不收录**。
+
+### 3. 改动
+
+- `native/core/provider_hongguo_catalog.go`：
+  - 新增 25 项题材表 `hongguoAppThemes`（ID + 中文名，顺序即分类栏展示顺序）与
+    分类 ID 前缀 `theme:`（例：`theme:cate_5022` = 都市）；
+  - `fetchHongguoAppCatalogCategory` 里原来写死的 `genres` 循环改成 feed 描述
+    （cursor / scene / name / genre / themes），`category == ""` 与 genre key 两条
+    老路径的请求、游标键、分页/重试/去重/持久化逻辑逐字不变；
+  - 题材分类：`genre=short_play`、`category_dim_theme=[题材ID]`、`req_scene=default`、
+    `sort=online_time`，兜底分类名用题材中文名，游标键是 `category:theme:cate_XXXX`
+    （必须与 `app_runtime.go` 里 `state.Feeds["category:"+category]` 的键名严格一致）；
+  - 非法分类仍返回「红果分类无效」。
+- `native/core/app_categories.go`：`validNativeCategory` 接受 25 个题材分类；
+  `nativeCategories` 在 全部 + 真人剧/漫剧/AI 剧 之后追加 25 个题材（合计 29 项）。
+- `native/core/provider_hongguo_app.go`：抽出 `validHongguoCatalogFeedKey`，
+  `restoreHongguoCatalog` 用它对游标键做白名单校验，新增接受题材键
+  （`category:theme:cate_XXXX` / `theme:cate_XXXX`），持久化字段与格式未动。
+- 新增 `native/core/provider_hongguo_theme_test.go`（离线 httptest，不联网）：
+  分类列表 29 项与顺序、非法/未收录题材被拒、题材请求体（genre / category_dim_theme /
+  req_scene / offset / 第二页 offset=18）、genre 路径仍发送空题材数组、
+  重启后题材游标不丢。
+
+### 4. 影响边界
+
+- 题材分类固定 `genre=short_play`：选「漫剧 / AI 剧」不会带题材，因为站方那两个
+  scene 带题材一律 0 条。
+- 只动 Go 层分类来源与请求 payload，Dart 侧分类栏仍完全按 `categories` 接口返回渲染，
+  无 Dart 改动；其它站源、播放/取流链路不受影响。
+- 「魔幻」缺一个题材属于站方数据问题，接口真的返回 0 条，不在本版硬塞。
+
+### 5. 验证
+
+离线单测（`go test ./core/ -run 'TestNativeHongguoTheme|TestNativeHongguoGenreRequests|TestNativeHongguoCatalogRestoreKeepsThemeCursor'`）
+全部通过；`go build ./...` 与 `go vet ./core/` 无告警。
+待 CI 出包后真机复验（验证点：红果分类栏出现 25 个题材分类，点进去有内容、能正常翻页）。

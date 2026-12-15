@@ -45,9 +45,9 @@ type Config struct {
 }
 
 type Downloader struct {
-	rankings              rankingCache
-	cfg                   Config
-	client                *http.Client
+	rankings rankingCache
+	cfg      Config
+	client   *http.Client
 	// directClient 与 client 共用解析器与 CDN 通道，但不挂系统代理。
 	// 只给「媒体资产请求被代理出口拒绝」时的一次性回退用（见 network_media.go）。
 	directClient          *http.Client

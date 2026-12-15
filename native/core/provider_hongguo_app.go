@@ -107,11 +107,8 @@ func (downloader *Downloader) restoreHongguoCatalog(state *hongguoCatalogState) 
 	}
 	cloned := cloneHongguoCatalogState(state)
 	for name, cursor := range cloned.Feeds {
-		known := false
-		for _, genre := range hongguoAppGenres {
-			known = known || name == genre.key || name == "category:"+genre.key
-		}
-		if !known || !cursor.Initialized || cursor.Offset < 0 || cursor.Offset > 1_000_000 || len(cursor.SessionID) > 4096 || len(cursor.LastID) > 256 || len(cursor.PageSignature) > 64 {
+		// 只保留认识的目录流键（genre 流与题材流），未知键直接丢弃。
+		if !validHongguoCatalogFeedKey(name) || !cursor.Initialized || cursor.Offset < 0 || cursor.Offset > 1_000_000 || len(cursor.SessionID) > 4096 || len(cursor.LastID) > 256 || len(cursor.PageSignature) > 64 {
 			delete(cloned.Feeds, name)
 		}
 	}
