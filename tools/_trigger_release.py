@@ -6,7 +6,7 @@
 import gh_api as api
 
 BRANCH = "main"
-MSG = "发布 0.2.94 / TV 1.0.25：媒体取流加直连回退、分类首屏自动补齐，修掉开代理站源全挂与目录太少"
+MSG = "发布 0.2.95 / TV 1.0.26：去掉缓存题材标签拼出的本地伪分类，修掉玄幻仙侠/奇幻脑洞这类分类只有 1 部剧、加载更多无效"
 
 ref = api.get(api.repo_path(f"/git/ref/heads/{BRANCH}"))
 head_sha = ref["object"]["sha"]

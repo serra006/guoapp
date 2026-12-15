@@ -131,17 +131,10 @@ class CatalogBrowser {
         choice.requests[source.id] = category.id;
       }
     }
-    final names = {
-      for (final source in group.sources)
-        for (final item in _library[source.id]?.values ?? const <Drama>[])
-          categoryName(item.category),
-    }.toList()..sort();
-    for (final name in names) {
-      choices.putIfAbsent(
-        name,
-        () => _CatalogChoice(CatalogCategory('local:$name', name, local: true)),
-      );
-    }
+    // 不再把缓存条目自带的「第一个题材标签」拼成分类标签：
+    // 像红果的「玄幻仙侠」「奇幻脑洞」只是某部剧 category 字段的细标签，
+    // 站源接口并没有对应的分类可翻页，点进去只能过滤本机已缓存的少量条目，
+    // 常见表现就是「只有一个片子、加载更多也出不来」。分类栏只保留站源真实提供的分类。
     return choices.values.toList();
   }
 
@@ -150,9 +143,10 @@ class CatalogBrowser {
     for (final choice in _choices(group)) choice.category,
   ];
 
-  _CatalogChoice? _choice(SourceGroup group, String category) => _choices(
-    group,
-  ).where((choice) => choice.category.id == category).firstOrNull;
+  _CatalogChoice? _choice(SourceGroup group, String category) =>
+      _choices(group)
+          .where((choice) => choice.category.id == category)
+          .firstOrNull;
 
   Future<CatalogPage> load(
     SourceGroup group, {
