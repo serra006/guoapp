@@ -451,6 +451,66 @@ func (downloader *Downloader) hongguoPlaybackIdentityOrFallback(ctx context.Cont
 	return hongguoIdentityState{DeviceID: client.state.DeviceID, InstallID: client.state.InstallID}
 }
 
+// hongguoPlaybackSessionIdentity 返回「本进程播放会话」用的登记身份。
+//
+// 2026-12-15 起站方开始对跨进程复用的陈旧身份回 HTTP 200 + 0 字节（旧代码只在
+// NoMedia 时重新登记，空体从不重登记，于是一次播成功后后续全失败）。上游现行做法
+// 是不持久化取流身份：每个进程首次播放新登记一个匿名身份，之后整个进程复用它。
+// 这里同样：本进程内还没成功登记过（client.sessionBound 为 false）就先强制登记一次
+// 并落盘（hongguoPlaybackIdentityState(ctx, true) 内部会 saveHongguoIdentity），
+// 并发播放用 sessionBindCall 合并成同一次登记。
+//
+// 登记失败时回退：先用磁盘上的旧身份（hongguoPlaybackIdentityState(ctx, false)），
+// 再不行沿用 hongguoPlaybackIdentityOrFallback 的内存随机身份，保持旧链路可尝试。
+func (downloader *Downloader) hongguoPlaybackSessionIdentity(ctx context.Context) hongguoIdentityState {
+	client := downloader.hongguoClient()
+	client.identityMu.Lock()
+	if client.sessionBound {
+		client.identityMu.Unlock()
+		return downloader.hongguoPlaybackIdentityFallback(ctx)
+	}
+	if pending := client.sessionBindCall; pending != nil {
+		client.identityMu.Unlock()
+		select {
+		case <-pending.done:
+			if pending.err == nil && hongguoIdentityValid(pending.state) {
+				return pending.state
+			}
+			return downloader.hongguoPlaybackIdentityFallback(ctx)
+		case <-ctx.Done():
+			return downloader.hongguoPlaybackIdentityFallback(ctx)
+		}
+	}
+	call := &hongguoIdentityCall{done: make(chan struct{})}
+	client.sessionBindCall = call
+	client.identityMu.Unlock()
+
+	state, err := downloader.hongguoPlaybackIdentityState(ctx, true)
+
+	client.identityMu.Lock()
+	call.state = state
+	call.err = err
+	if err == nil && hongguoIdentityValid(state) {
+		client.sessionBound = true
+	}
+	client.sessionBindCall = nil
+	client.identityMu.Unlock()
+	close(call.done)
+	if err == nil && hongguoIdentityValid(state) {
+		return state
+	}
+	return downloader.hongguoPlaybackIdentityFallback(ctx)
+}
+
+// hongguoPlaybackIdentityFallback 是会话身份登记失败后的回退：先读磁盘旧身份，
+// 再不行用内存随机身份（与改造前 hongguoPlaybackIdentityOrFallback 的行为一致）。
+func (downloader *Downloader) hongguoPlaybackIdentityFallback(ctx context.Context) hongguoIdentityState {
+	if state, err := downloader.hongguoPlaybackIdentityState(ctx, false); err == nil && hongguoIdentityValid(state) {
+		return state
+	}
+	return downloader.hongguoPlaybackIdentityOrFallback(ctx, false)
+}
+
 // hongguoGuestCookie 把登记下发的游客票据拼成 Cookie 头。
 //
 // 顺序与空值形态跟官方客户端一致：passport_csrf_token 那两条留空但**必须存在**，

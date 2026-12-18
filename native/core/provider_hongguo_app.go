@@ -74,6 +74,10 @@ type hongguoAppClient struct {
 	identityLoaded bool
 	identity       hongguoIdentityState
 	identityCall   *hongguoIdentityCall
+	// 播放会话身份（见 hongguoPlaybackSessionIdentity）：本进程首次取流时新登记一次，
+	// 之后整个进程复用它。sessionBindCall 让并发播放共用同一次「进程内首次登记」。
+	sessionBound    bool
+	sessionBindCall *hongguoIdentityCall
 }
 
 func (downloader *Downloader) hongguoClient() *hongguoAppClient {

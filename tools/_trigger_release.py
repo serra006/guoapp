@@ -6,7 +6,7 @@
 import gh_api as api
 
 BRANCH = "main"
-MSG = "发布 0.2.96 / TV 1.0.27：红果分类栏新增 25 个真实题材分类（都市/古装/玄幻/奇幻/悬疑等），可按题材筛选并正常翻页"
+MSG = "发布 0.2.97 / TV 1.0.28：红果取流迁移现行 7.4.7.32 协议并补身份恢复，修复红果点播放提示取流失败、首播后二次不可播"
 
 ref = api.get(api.repo_path(f"/git/ref/heads/{BRANCH}"))
 head_sha = ref["object"]["sha"]

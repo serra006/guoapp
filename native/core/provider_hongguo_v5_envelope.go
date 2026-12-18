@@ -16,6 +16,10 @@ package core
 // 来源：https://github.com/N3urda/hongguoTV/blob/69f219e/kotlin-tv/SIGNING_V5.md
 // 与同 SHA 的 kotlin-tv/core/.../Signer.kt（GPL-3.0-only 派生，字段表与推导过程公开）。
 // 这里只按字段表重新实现，没有复制 Kotlin 代码。
+//
+// 2026-12-03 起（上游 0.16.30 / HongGuo-PC 6.42，现行客户端 7.4.7.32）：信封形状不变
+// （device 36 tag 至 tag 38），但 message field 10 的 flags 改成**全零 8 字节**
+// （旧值 {0x44,0x80,...} 已不被接受），见 hongguoV5EnvelopeFlags。
 
 import (
 	"context"
@@ -94,10 +98,29 @@ func hongguoV5EnvelopeMedusaWith(profile hongguoV5Profile, query string, body []
 	return hongguoV5EnvelopeMedusaWithTag(profile, query, body, stamp, hongguoV5Field21Tag(), nonce, started, next)
 }
 
+// hongguoV5EnvelopeFlags 是完整信封里 message field 10 的 8 字节 flags。
+//
+// 2026-12-03 起上游（N3urda/hongguoTV 0.16.30）与 HongGuo-PC 6.42 的写up 一致：
+// 现行客户端（新旧画像都算）发出的这 8 个字节**全是 0**，不再是旧的
+// {0x44, 0x80, 0, 0, 0, 0, 0, 0}。flags 既进 protobuf field 10、也进外层
+// transformed 前缀，任一字节不对都会退回 HTTP 200 + 0 字节。
+func hongguoV5EnvelopeFlags() []byte {
+	return make([]byte, 8)
+}
+
 // hongguoV5EnvelopeMedusaWithTag 在完整信封形态上暴露 medusa message field 21 档位，
-// 供「312 ↔ 369」阶梯重试使用（见 hongguoV5Field21Ladder）。
+// 供「312 ↔ 369」阶梯重试使用（见 hongguoV5Field21Ladder）。flags 用现行零值。
 func hongguoV5EnvelopeMedusaWithTag(profile hongguoV5Profile, query string, body []byte, stamp uint32,
 	tag int, nonce string, started int64, next func() (uint32, error)) (string, error) {
+	return hongguoV5EnvelopeMedusaWithFlags(profile, query, body, stamp, tag, hongguoV5EnvelopeFlags(), nonce, started, next)
+}
+
+// hongguoV5EnvelopeMedusaWithFlags 是 hongguoV5EnvelopeMedusaWithTag 的可注入 flags 版本。
+//
+// 生产链路固定传 hongguoV5EnvelopeFlags()（全零）；显式传 flags 只给单测锚定
+// 「零 flags 与旧 0x44 0x80 产出不同」用，**不要**从调用方传别的值进生产链路。
+func hongguoV5EnvelopeMedusaWithFlags(profile hongguoV5Profile, query string, body []byte, stamp uint32,
+	tag int, flags []byte, nonce string, started int64, next func() (uint32, error)) (string, error) {
 	queryHash := hongguoSM3([]byte(query))
 	bodyHash := md5.Sum(body)
 	f13 := hongguoV5F13(queryHash[:], bodyHash[:], stamp)
@@ -149,7 +172,6 @@ func hongguoV5EnvelopeMedusaWithTag(profile hongguoV5Profile, query string, body
 		hongguoV5SF(14, profile.VersionName),
 	)
 
-	flags := []byte{0x44, 0x80, 0, 0, 0, 0, 0, 0}
 	counters := hongguoV5Proto(
 		hongguoV5SF(1, 305), hongguoV5SF(2, 4), hongguoV5SF(3, 694367), hongguoV5SF(5, 1621072674),
 	)

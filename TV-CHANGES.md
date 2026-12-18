@@ -1356,3 +1356,65 @@ CI 出包后真机确认：红果分类栏只剩 全部 / 推荐 / 真人剧 / �
 离线单测（`go test ./core/ -run 'TestNativeHongguoTheme|TestNativeHongguoGenreRequests|TestNativeHongguoCatalogRestoreKeepsThemeCursor'`）
 全部通过；`go build ./...` 与 `go vet ./core/` 无告警。
 待 CI 出包后真机复验（验证点：红果分类栏出现 25 个题材分类，点进去有内容、能正常翻页）。
+
+## 二十八、红果取流迁移到 7.4.7.32 协议并补身份恢复（TV 1.0.28 / 手机 0.2.97，2026-12-19）
+
+### 1. 现象
+
+红果首页、分类、详情都能正常浏览，但点播放提示
+「红果 App 取流失败：红果 App 接口未返回有效数据；网页取流失败…；备用取流失败…」。
+手机端 0.2.96 上表现为「设备第一次可以播放，第二次就无法播放」——首播成功后，
+同一身份后续点击全部失败，重启 App 也不恢复（持久化身份跨进程复用）。
+
+### 2. 根因（已用一次性探测核实，探测脚本已删除）
+
+- 站方已把取流准入切到现行 App **7.4.7.32** 画像：query 是「当前 App 基础 20 项」，
+  Medusa 完整信封（device 36 tag 至 tag 38）的 message field 10 flags 必须是**全零 8 字节**
+  （旧的 0x44 0x80 已不被接受），message field 21 = **369**（312 会 200 + 0 字节）。
+  我们主链路仍停在 7.3.9.32 老签名 `video_tab`、7.4.5.32 信封 `player/v1`（旧 flags）
+  与三条老入口，12-15 之后统一回 HTTP 200 + 0 字节（即 `errHongguoAppEmpty`）。
+- 另一个原因是身份不更新：代码只在「响应正常但没有该 vid（NoMedia）」时才重新登记身份，
+  空体从不重登记；而手机上持久化的身份是 12-15 登记并跨进程复用的，站方现在对陈旧身份
+  回空体，于是「首播能用、之后的播放全失败」。上游现在不持久化取流身份：每个进程首次
+  播放新登记一个匿名身份，遇到全空响应换身份重试一次。
+- 12-19 临时探测结论：新登记身份走 7.4.7.32 单集 POST（reading.snssdk.com，tag 369，
+  零 flags）返回 200 / ~6.3KB、code=0，解析出 720P / 2 变体 / 16B CENC key；新协议 v5 签名
+  的 `video_tab` GET 在 b / hl / lf 三个 host 全部 200 / ~21KB，解析出 1080P / 10 变体；
+  同一身份连续多次、换 vid、换身份后全部成功。
+
+### 3. 改动
+
+- 新增 `native/core/provider_hongguo_v5_current.go`：
+  - 7.4.7.32 画像常量（74732 / 7.4.7.32 / 25053RT47C / Redmi / 16 / 36 /
+    1280*2772 / 520 / BP2A.250605.031.A3 / update_64）、基础 20 项有序 pair、
+    单集扁平 JSON payload（gzip 后发送）、video_tab 追加的 9 项业务参数；
+  - `hongguoV5CurrentSingleRequest`（POST `reading.snssdk.com/novel/player/video_model/v1/`，
+    头只有 `okhttp/4.12.0` UA + Accept + Content-Type + Content-Encoding: gzip +
+    x-ss-stub + 三元组签名头）、`hongguoV5CurrentVideoTabRequest`（GET video_tab，
+    b / hl / lf 三个 host，对空字节签名，只带 UA / Accept / Accept-Language + 三元组）；
+  - 响应语义与旧链路一致（20 秒超时、非 200 报错、0 字节/超限归 `errHongguoAppEmpty`、
+    UseNumber 解析、业务 code 非 0 报「红果取流接口暂不可用（code）」）。
+- `native/core/provider_hongguo_v5_envelope.go`：完整信封 message field 10 的 flags
+  改为 `hongguoV5EnvelopeFlags()` 全零 8 字节（旧 `{0x44,0x80,...}`）；拆出
+  `hongguoV5EnvelopeMedusaWithFlags` 供离线单测锚定新旧 flags 差异，生产签名路径不变。
+- `native/core/provider_hongguo_native_media.go`：`resolveHongguoAppMedia` 顺序改为
+  一、现行 video_tab b 主机 → 二、现行单集 POST → 三、现行 video_tab 其余主机（hl、lf，
+  每 host 独立判空、一空继续换 host）→ 四、旧 `video_tab`（73932 老签名）→
+  五、旧 v5 信封（74532，保留 312↔369 阶梯）→ 六、三条老入口（遇空即停语义保持）；
+  现行协议 1～3 全空 / NoMedia 时按 30 秒冷却换一个新登记身份重跑一次（最多一次）。
+- `native/core/provider_hongguo_register.go` + `provider_hongguo_app.go`：
+  新增 `hongguoPlaybackSessionIdentity`——本进程首次取流强制登记一个匿名身份并落盘，
+  并发播放合并成同一次登记；登记失败回退磁盘旧身份，再不行回退内存随机身份。
+- 新增离线测试 `native/core/provider_hongguo_v5_current_test.go`（全部本地桩、零外网）。
+
+### 4. 影响边界
+
+- 只改红果取流链路的请求形状、顺序与身份策略；目录 / 搜索 / 详情 / 弹幕、其它站源、
+  题材分类等全部不变，Dart 侧无改动，对用户的错误文案映射不变。
+- 旧 `video_tab` / v5 信封 / 三条老入口保留为回退，站方哪天又切回旧画像仍能接上。
+
+### 5. 验证
+
+离线单测（`go test ./core/ -run 'TestHongguo|TestSignHongguo'`）全部通过；`go build ./...`
+与 `go vet ./core/` 无告警。待 CI 出包后真机复验（验证点：红果点播放能正常起播，
+连续播放多集 / 多部不出现「接口未返回有效数据」）。

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,9 +17,9 @@ func (downloader *Downloader) resolveHongguoAppMedia(ctx context.Context, videoI
 		return providerMedia{}, errors.New("红果视频 ID 无效")
 	}
 
-	// 三条入口共用一套「登记身份 + 登记机型 + 先签后退不签」的发送方式
+	// 三条老入口共用一套「登记身份 + 登记机型 + 先签后退不签」的发送方式
 	// （见 hongguoPlaybackAttempt）。区别在集群、路径与 payload 形状：
-	//   一、a 集群 video_model/v1/          —— 官方现行单集入口，响应 data.video_model
+	//   一、a 集群 video_model/v1/          —— 早期单集入口，响应 data.video_model
 	//   二、b 集群 multi_video_model/v1/    —— 键 "1"（入口要求，不是画质档位）
 	//   三、b 集群 multi_video_model/preload/v1/ —— 键 1004 = 短剧，上一代社区实测入口
 	// 红果会把这几条入口来回开合，任一条恢复就自动接上。
@@ -84,14 +85,69 @@ func (downloader *Downloader) resolveHongguoAppMedia(ctx context.Context, videoI
 		return providerMedia{}, firstErr
 	}
 
-	state := downloader.hongguoPlaybackIdentityOrFallback(ctx, false)
+	// 会话身份：本进程首次取流新登记一个匿名身份（12-15 起陈旧持久化身份会被
+	// 站方回 200 + 0 字节，且旧代码「空体不重登记」导致首播成功后后续全失败）。
+	state := downloader.hongguoPlaybackSessionIdentity(ctx)
 
-	// 零、GET video_tab（2026-12-03 起的主入口）。
-	//
-	// 12-03 实测：v5 的 POST player/v1 与下面三条老入口全部 200 + 0 字节，
-	// 而这一条 GET 同身份同 vid 立刻返回 21.5KB。上游 0.16.28 也把它当首选。
-	// 它走的是播放签名五件套 + 9 个业务 query，与 v5 的 gzip 信封完全不同，
-	// 所以单独一条分支；成功即清掉 v5 的空响应冷却，避免下次播放被误闸。
+	// 现行 App 7.4.7.32 协议的三步（见 provider_hongguo_v5_current.go）：
+	//   一、video_tab b 主机（v5 签名）—— 1080P 优先，与目录/详情同集群；
+	//   二、单集 POST reading.snssdk.com —— 720P 快速兜底；
+	//   三、video_tab 其余主机（hl、lf）—— 每个 host 独立判空，一空继续换 host，不整条停。
+	// 每个阶段只在自己是第一个错误时写 firstErr，与原来的口径一致。
+	current := func(state hongguoIdentityState) (providerMedia, error) {
+		if len(hongguoV5CurrentTabBases) == 0 {
+			if firstErr == nil {
+				firstErr = errors.New("红果取流地址配置为空")
+			}
+			return providerMedia{}, firstErr
+		}
+		if media, err := downloader.hongguoV5CurrentVideoTabMediaAt(ctx, hongguoV5CurrentTabBases[0], state, videoID); err == nil {
+			return media, nil
+		} else if firstErr == nil {
+			firstErr = err
+		}
+		if media, err := downloader.hongguoV5CurrentSingleMedia(ctx, state, videoID); err == nil {
+			return media, nil
+		} else if firstErr == nil {
+			firstErr = err
+		}
+		for _, base := range hongguoV5CurrentTabBases[1:] {
+			if ctx.Err() != nil {
+				break
+			}
+			if media, err := downloader.hongguoV5CurrentVideoTabMediaAt(ctx, base, state, videoID); err == nil {
+				return media, nil
+			} else if firstErr == nil {
+				firstErr = err
+			}
+		}
+		return providerMedia{}, firstErr
+	}
+
+	if media, err := current(state); err == nil {
+		hongguoV5ClearEmptyCooldown()
+		return media, nil
+	}
+
+	// 现行协议 1～3 全空 / 没有本次 vid：换一个新登记的身份把 1～3 重跑一次
+	// （最多换一次，不循环）。冷却门见 hongguoPlaybackRotateGate。
+	if hongguoPlaybackNeedsNewIdentity(firstErr) && ctx.Err() == nil {
+		now := time.Now()
+		if hongguoPlaybackRotateAllowed(now) {
+			if retryState, registerErr := downloader.hongguoPlaybackIdentityState(ctx, true); registerErr == nil && hongguoIdentityValid(retryState) {
+				hongguoPlaybackRotateClosed(now, true)
+				state = retryState
+				if media, err := current(retryState); err == nil {
+					hongguoV5ClearEmptyCooldown()
+					return media, nil
+				}
+			} else {
+				hongguoPlaybackRotateClosed(now, false)
+			}
+		}
+	}
+
+	// 四、旧 video_tab（73932 老签名，a 集群）保留为回退。
 	if media, err := downloader.hongguoVideoTabMedia(ctx, state, videoID); err == nil {
 		hongguoV5ClearEmptyCooldown()
 		return media, nil
@@ -99,32 +155,54 @@ func (downloader *Downloader) resolveHongguoAppMedia(ctx context.Context, videoI
 		firstErr = err
 	}
 
-	// 一、v5 入口（2026-11-16 ~ 2026-12-02 的应答链路，留作回退）。
-	// 它自己带 gzip + 三元组签名，与下面三条老入口的发送路径完全不同，
-	// 所以单独走一条分支，而不是塞进 entries 表里。
+	// 五、旧 v5 信封（74532 / player/v1，保留 312↔369 档位阶梯）留作回退。
 	if media, err := downloader.hongguoV5Attempt(ctx, state, videoID); err == nil {
 		return media, nil
 	} else if firstErr == nil {
 		firstErr = err
 	}
 
+	// 六、三条老入口（遇空即停的语义保持）。
 	if media, err := runAll(state); err == nil {
 		return media, nil
-	}
-	// 只有「响应正常但没有本次 vid」才值得重新登记一次拿新身份再跑一遍（不是循环）。
-	// 空体不重登记：6 台不同机型 × 3 个登记集群 × 游客票据齐全的实测结论是换身份也
-	// 不会让它返回数据，重登记只会白送服务端一批无意义的设备登记记录。
-	if errors.Is(firstErr, errHongguoAppNoMedia) && ctx.Err() == nil {
-		if retryState, registerErr := downloader.hongguoPlaybackIdentityState(ctx, true); registerErr == nil {
-			if media, err := runAll(retryState); err == nil {
-				return media, nil
-			}
-		}
 	}
 	if firstErr == nil {
 		firstErr = errHongguoAppNoMedia
 	}
 	return providerMedia{}, firstErr
+}
+
+// 换身份冷却（现行协议全空时换一个新登记身份重试一次）。
+//
+// 换身份会新增一条设备登记，有把整机登记配额打满的风险，所以做进程内冷却：
+// 登记成功（rotated=true）后 30 秒内不再换，登记本身失败后 5 秒内不再换
+// （与 hongguoV5RotateGate 同一套节奏）。
+const (
+	hongguoPlaybackRotateCooldown = 30 * time.Second
+	hongguoPlaybackRotatePenalty  = 5 * time.Second
+)
+
+var hongguoPlaybackRotateGate struct {
+	mu    sync.Mutex
+	until time.Time
+}
+
+// hongguoPlaybackRotateAllowed 判断此刻是否允许为取流换一次身份。
+func hongguoPlaybackRotateAllowed(now time.Time) bool {
+	hongguoPlaybackRotateGate.mu.Lock()
+	defer hongguoPlaybackRotateGate.mu.Unlock()
+	return !now.Before(hongguoPlaybackRotateGate.until)
+}
+
+// hongguoPlaybackRotateClosed 关闭换身份闸门：成功 30 秒，登记失败 5 秒。
+func hongguoPlaybackRotateClosed(now time.Time, rotated bool) {
+	wait := hongguoPlaybackRotateCooldown
+	if !rotated {
+		wait = hongguoPlaybackRotatePenalty
+	}
+	hongguoPlaybackRotateGate.mu.Lock()
+	hongguoPlaybackRotateGate.until = now.Add(wait)
+	hongguoPlaybackRotateGate.mu.Unlock()
 }
 
 // hongguoPlaybackAttempt 对单个入口做「先带签名、空响应再退不签名」的两次尝试。
@@ -157,8 +235,8 @@ func (downloader *Downloader) hongguoPlaybackAttempt(ctx context.Context, base, 
 
 // hongguoPlaybackNeedsNewIdentity 判断失败是否属于「凭证不被服务端接受」的软拒绝：
 // HTTP 200 + 0 字节，或响应里根本没有本次请求的 vid。只有这两类才值得换一种凭证形态
-// 再发一次（hongguoPlaybackAttempt 用它决定「签名被拒后是否退不签名」）。
-// 注意：resolveHongguoAppMedia 只在 NoMedia 时重新登记身份，空体不重登记。
+// 再发一次（hongguoPlaybackAttempt 用它决定「签名被拒后是否退不签名」）；
+// resolveHongguoAppMedia 现行协议 1～3 全空时也据此换一个新登记身份重试一次。
 func hongguoPlaybackNeedsNewIdentity(err error) bool {
 	return err != nil && (errors.Is(err, errHongguoAppEmpty) || errors.Is(err, errHongguoAppNoMedia))
 }
